@@ -8,9 +8,11 @@
 // Fingers go to the engine as touch points in frame pixels; Aura's gesture
 // recogniser makes taps, scrolls, flings and pinches of them. Typing: the
 // phone raises its keyboard only for a focused text control, so an invisible
-// TextBox takes the keyboard's edits and passes them on. The keyboard comes
-// up when the page asks for it -- the user tapped a field -- and while it is
-// up the page is inset by what it covers, so the field stays in view.
+// TextBox takes the keyboard's edits and passes them on. It keeps the word
+// being written, shown by the engine as a composition, for keyboards that put
+// marks on letters already typed (TypedWord.h). The keyboard comes up when the
+// page asks for it -- the user tapped a field -- and while it is up the page
+// is inset by what it covers, so the field stays in view.
 //
 // Adapted from gecko-w10m's client/EngineView, which found out the hard way
 // how a Windows 10 Mobile keyboard and back button behave.
@@ -18,7 +20,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
+
+#include "TypedWord.h"
 
 namespace venetium_w10m::client {
 
@@ -73,6 +78,16 @@ class EngineView {
   void ReportKeyboard(winrt::Windows::Foundation::Rect occluded);
   bool SinkFocused() const;
   void SendKey(int32_t vkey);
+  // Whether a word in this kind of field stays in the sink until finished.
+  bool Composes(int32_t kind) const;
+  void SetSink(std::wstring const& text);
+  void SendText(std::wstring const& text);
+  // Tells the engine what changed in the sink's text.
+  void SyncSink();
+  // The word being written goes into the page as it is (a key, a tap).
+  void FinishWord();
+  // ... or is forgotten: the engine finished it when its field lost focus.
+  void DropWord();
   static void PostToUi(std::function<void()> work);
 
   winrt::Windows::UI::Xaml::Controls::Grid root_{nullptr};
@@ -114,7 +129,8 @@ class EngineView {
 
   // Text input.
   bool typing_ = false;
-  bool clearing_ = false;
+  TypedWord word_;
+  bool composing_ = false;  // an input method's own composition is open
   bool followPending_ = false;
   uint32_t lastTextSerial_ = 0;
   int32_t sinkKind_ = -1;

@@ -350,6 +350,8 @@ void EngineView::OnPointer(PointerRoutedEventArgs const& args, int32_t state) {
   auto point = args.GetCurrentPoint(input_);
   int32_t x = 0, y = 0;
   if (!ToFrame(point.Position(), &x, &y)) return;
+  // A tap may move the caret or press Send: the word goes in before it.
+  if (state == 0) FinishWord();
   const uint32_t id = pointer.PointerId();
   if (pointer.PointerDeviceType() ==
       winrt::Windows::Devices::Input::PointerDeviceType::Mouse) {
@@ -474,26 +476,29 @@ void EngineView::WireKeyboard() {
   sink_.LostFocus([this](IInspectable const&, RoutedEventArgs const&) {
     sink_.IsTabStop(false);
     if (!typing_) return;
+    FinishWord();
     typing_ = false;
     if (Api().set_keyboard_inset) Api().set_keyboard_inset(0);
   });
 
   // The on-screen keyboard edits the focused control through the text
   // services; the only sign of a keystroke is that the control's text
-  // changed. What lands here goes to the engine and the sink is emptied, so
-  // the next change is a clean delta.
+  // changed (SyncSink). An input method's own composition (pinyin, kana) is
+  // left alone until it ends.
   sink_.TextChanged([this](IInspectable const&, TextChangedEventArgs const&) {
-    if (clearing_) return;
-    auto typed = sink_.Text();
-    if (typed.empty()) return;
-    if (Api().input_text && typing_) {
-      Api().input_text(reinterpret_cast<const uint16_t*>(typed.c_str()),
-                       static_cast<int32_t>(typed.size()));
-    }
-    clearing_ = true;
-    sink_.Text(L"");
-    clearing_ = false;
+    SyncSink();
   });
+  sink_.TextCompositionStarted(
+      [this](TextBox const&, TextCompositionStartedEventArgs const&) {
+        composing_ = true;
+      });
+  sink_.TextCompositionEnded(
+      [this](TextBox const&, TextCompositionEndedEventArgs const&) {
+        composing_ = false;
+        // The text may not change any more. Posted: the control is still
+        // closing the composition.
+        PostToUi([this]() { SyncSink(); });
+      });
 
   // A paste is the engine's: Ctrl+V reaches it as a key (below) and it
   // pastes from its own clipboard, which holds the phone's. The sink pasting
@@ -517,18 +522,30 @@ void EngineView::WireKeyboard() {
         // the engine as a key.
         if ((HeldModifiers() & (2 | 4)) &&
             ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9'))) {
+          FinishWord();
           SendKey(code);
           args.Handled(true);
           return;
         }
         switch (code) {
-          case 8:   // Back
+          case 8:  // Back
+            // Within the word it is the sink's to edit, and the change goes
+            // over as any other. Whether the sink has done so yet or not,
+            // the key itself is only for text the sink does not hold.
+            if (!word_.Empty()) {
+              SyncSink();
+              break;
+            }
+            SendKey(code);
+            args.Handled(true);
+            break;
           case 9:   // Tab
           case 13:  // Enter
           case 27:  // Escape
           case 33: case 34: case 35: case 36:  // PageUp, PageDown, End, Home
           case 37: case 38: case 39: case 40:  // arrows
           case 46:  // Delete
+            FinishWord();
             SendKey(code);
             args.Handled(true);
             break;
@@ -566,6 +583,60 @@ bool EngineView::SinkFocused() const {
   }
 }
 
+bool EngineView::Composes(int32_t kind) const {
+  // Not in fields a word never belongs in: a password (2), an e-mail address
+  // (4), numbers (5, 6). Those take every character as it comes.
+  return Api().input_composition &&
+         (kind == 1 || kind == 3 || kind == 7 || kind == 8);
+}
+
+void EngineView::SetSink(std::wstring const& text) {
+  if (sink_.Text() == text) return;
+  sink_.Text(text);
+  sink_.Select(static_cast<int32_t>(text.size()), 0);
+}
+
+void EngineView::SendText(std::wstring const& text) {
+  if (text.empty() || !Api().input_text) return;
+  Api().input_text(reinterpret_cast<const uint16_t*>(text.c_str()),
+                   static_cast<int32_t>(text.size()));
+}
+
+void EngineView::SyncSink() {
+  std::wstring text(sink_.Text());
+  if (!typing_ || !Composes(sinkKind_)) {
+    if (typing_) SendText(text);
+    word_.Finish();
+    SetSink(L"");
+    return;
+  }
+  const TypedWord::Change change = word_.Update(std::move(text), composing_);
+  // The commit takes the place of the composition the engine shows.
+  if (!change.commit.empty()) {
+    SendText(change.commit);
+    SetSink(change.word);
+  }
+  if (change.composition) {
+    Api().input_composition(
+        reinterpret_cast<const uint16_t*>(change.word.c_str()),
+        static_cast<int32_t>(change.word.size()));
+  }
+}
+
+void EngineView::FinishWord() {
+  if (!typing_) return;
+  SyncSink();
+  SendText(word_.Finish());
+  composing_ = false;
+  SetSink(L"");
+}
+
+void EngineView::DropWord() {
+  word_.Finish();
+  composing_ = false;
+  SetSink(L"");
+}
+
 void EngineView::ReportKeyboard(Rect occluded) {
   if (!Api().set_keyboard_inset) return;
   int32_t pixels = 0;
@@ -589,6 +660,8 @@ void EngineView::ReportKeyboard(Rect occluded) {
 
 void EngineView::ApplyInputKind(int32_t kind) {
   if (kind == sinkKind_) return;
+  // Another field: the engine ended the composition with the old one's focus.
+  DropWord();
   sinkKind_ = kind;
   InputScopeNameValue value = InputScopeNameValue::Default;
   switch (kind) {
@@ -634,6 +707,7 @@ void EngineView::FollowTextInput() {
     // A field clicked with a mouse (Continuum): the keyboard there, a USB or
     // Bluetooth one, types into the sink; no on-screen keyboard is raised.
     typing_ = true;
+    DropWord();
     ApplyInputKind(kind);
     sink_.IsTabStop(true);
     const bool focused = sink_.Focus(FocusState::Programmatic);
@@ -646,6 +720,7 @@ void EngineView::FollowTextInput() {
     // focuses one by itself does not ask).
     lastTextSerial_ = serial;
     typing_ = true;
+    DropWord();
     ApplyInputKind(kind);
     sink_.IsTabStop(true);
     const bool focused = sink_.Focus(FocusState::Programmatic);
@@ -662,6 +737,7 @@ void EngineView::FollowTextInput() {
     } catch (winrt::hresult_error const&) {
     }
   } else if (!wanted && !clicked && typing_) {
+    DropWord();
     typing_ = false;
     pane.TryHide();
   } else if (typing_ && kind != sinkKind_) {
@@ -670,6 +746,7 @@ void EngineView::FollowTextInput() {
 }
 
 void EngineView::HideKeyboard() {
+  FinishWord();
   typing_ = false;
   try {
     InputPane::GetForCurrentView().TryHide();
